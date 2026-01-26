@@ -16,9 +16,21 @@ from src.data_sources.treasury import fetch_daily_treasury_yield_curve
 from src.data_sources.vix import fetch_vix_history
 from src.data_sources.net_liquidity import fetch_us_net_liquidity
 from src.data_sources.crypto import fetch_btcusd
+from src.data_sources.usdc import fetch_usdc_premium
 from src.metrics import latest_prev_from_timeseries, make_metric_row
 from src.smart_money.service import confirm_add_to_library, normalize_input_address, preview_operations, sync_address
 from src.smart_money.storage import SmartMoneyStore
+from src.analysis.usdc_btc_analysis import (
+    prepare_merged_data,
+    calculate_correlation,
+    calculate_correlation_with_lag,
+    calculate_rolling_correlation,
+    calculate_granger_causality,
+    calculate_regression,
+    calculate_regime_analysis,
+    run_full_analysis,
+    generate_summary_report,
+)
 
 
 st.set_page_config(page_title="Crypto Macro Data Panel", layout="wide")
@@ -103,6 +115,10 @@ def _load_net_liquidity() -> pd.DataFrame:
 @st.cache_data(ttl=CONFIG.default_refresh_minutes * 60)
 def _load_btcusd() -> pd.DataFrame:
     return fetch_btcusd()
+
+@st.cache_data(ttl=CONFIG.default_refresh_minutes * 60)
+def _load_usdc_premium() -> pd.DataFrame:
+    return fetch_usdc_premium(days=1460)  # 约4年
 
 def render_dashboard() -> None:
     with st.sidebar:
@@ -628,11 +644,332 @@ def render_smart_money() -> None:
     st.dataframe(agg, use_container_width=True, hide_index=True)
 
 
+def render_usdc_btc_analysis() -> None:
+    """USDC溢价与BTC价格统计分析页面"""
+    st.title("USDC溢价 vs BTC价格 统计分析")
+    st.caption("分析最近四年数据，探索USDC溢价与BTC价格之间的统计学关系")
+    
+    # 加载数据
+    with st.spinner("正在加载数据..."):
+        usdc_df = _load_usdc_premium()
+        btc_df = _load_btcusd()
+    
+    if usdc_df.empty:
+        st.error("无法获取USDC溢价数据。请检查网络连接。")
+        return
+    if btc_df.empty:
+        st.error("无法获取BTC价格数据。请检查网络连接。")
+        return
+    
+    st.success(f"USDC数据来源: {usdc_df.attrs.get('source', 'Unknown')}")
+    st.success(f"BTC数据来源: {btc_df.attrs.get('source', 'Unknown')}")
+    
+    # 运行分析
+    with st.spinner("正在进行统计分析..."):
+        results = run_full_analysis(usdc_df, btc_df, years=4)
+    
+    if "error" in results:
+        st.error(results["error"])
+        return
+    
+    merged = results["merged_data"]
+    
+    # 显示数据概览
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.metric("数据点数量", f"{results['n_samples']:,}")
+    with col2:
+        st.metric("开始日期", str(results["date_range"]["start"]))
+    with col3:
+        st.metric("结束日期", str(results["date_range"]["end"]))
+    
+    st.divider()
+    
+    # ========== 1. 价格走势对比图 ==========
+    st.subheader("1. USDC溢价与BTC价格走势")
+    
+    # 转换日期格式
+    merged["date_dt"] = pd.to_datetime(merged["date"])
+    
+    fig1 = go.Figure()
+    fig1.add_trace(go.Scatter(
+        x=merged["date_dt"],
+        y=merged["usdc_premium"],
+        name="USDC溢价 (%)",
+        mode="lines",
+        line=dict(color="#2563eb"),
+    ))
+    fig1.add_trace(go.Scatter(
+        x=merged["date_dt"],
+        y=merged["btc_price"],
+        name="BTC价格 (USD)",
+        mode="lines",
+        yaxis="y2",
+        line=dict(color="#f59e0b"),
+    ))
+    fig1.update_layout(
+        xaxis=dict(title="", rangeslider=dict(visible=True)),
+        yaxis=dict(title="USDC溢价 (%)", side="left", tickformat=".3f"),
+        yaxis2=dict(title="BTC价格 (USD)", side="right", overlaying="y", tickformat=",.0f"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        height=500,
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig1, use_container_width=True)
+    
+    st.divider()
+    
+    # ========== 2. 相关性分析 ==========
+    st.subheader("2. 相关性分析")
+    
+    corr = results["correlation"]
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.markdown("##### 皮尔逊相关系数（线性关系）")
+        corr_color = "red" if corr.pearson_corr < 0 else "green"
+        st.markdown(f"<h2 style='color:{corr_color}'>{corr.pearson_corr:.4f}</h2>", unsafe_allow_html=True)
+        sig_text = "✅ 统计显著" if corr.pearson_pvalue < 0.05 else "❌ 不显著"
+        st.caption(f"p-value: {corr.pearson_pvalue:.2e} ({sig_text})")
+    
+    with col2:
+        st.markdown("##### 斯皮尔曼等级相关（单调关系）")
+        corr_color = "red" if corr.spearman_corr < 0 else "green"
+        st.markdown(f"<h2 style='color:{corr_color}'>{corr.spearman_corr:.4f}</h2>", unsafe_allow_html=True)
+        sig_text = "✅ 统计显著" if corr.spearman_pvalue < 0.05 else "❌ 不显著"
+        st.caption(f"p-value: {corr.spearman_pvalue:.2e} ({sig_text})")
+    
+    st.info(f"**解释**: {corr.interpretation()}")
+    
+    # 散点图
+    st.markdown("##### 散点图")
+    fig2 = px.scatter(
+        merged,
+        x="usdc_premium",
+        y="btc_price",
+        trendline="ols",
+        labels={"usdc_premium": "USDC溢价 (%)", "btc_price": "BTC价格 (USD)"},
+        title="USDC溢价 vs BTC价格散点图（含回归线）",
+    )
+    fig2.update_layout(height=450)
+    st.plotly_chart(fig2, use_container_width=True)
+    
+    st.divider()
+    
+    # ========== 3. 滞后相关分析 ==========
+    st.subheader("3. 滞后相关分析")
+    st.caption("分析USDC溢价和BTC价格在不同时间滞后下的相关性，正数表示USDC领先BTC，负数表示BTC领先USDC")
+    
+    lag_df = results["lag_correlation"]
+    if not lag_df.empty:
+        fig3 = go.Figure()
+        fig3.add_trace(go.Bar(
+            x=lag_df["lag"],
+            y=lag_df["pearson_corr"],
+            marker_color=["#dc2626" if c < 0 else "#16a34a" for c in lag_df["pearson_corr"]],
+        ))
+        fig3.add_hline(y=0, line_dash="dash", line_color="gray")
+        fig3.update_layout(
+            xaxis_title="滞后天数（正数=USDC领先）",
+            yaxis_title="皮尔逊相关系数",
+            height=400,
+        )
+        st.plotly_chart(fig3, use_container_width=True)
+        
+        # 找出最强相关
+        best_idx = lag_df["pearson_corr"].abs().idxmax()
+        best_row = lag_df.loc[best_idx]
+        
+        if best_row["lag"] > 0:
+            lead_text = f"USDC溢价领先BTC价格 **{int(best_row['lag'])}天** 时相关性最强"
+        elif best_row["lag"] < 0:
+            lead_text = f"BTC价格领先USDC溢价 **{abs(int(best_row['lag']))}天** 时相关性最强"
+        else:
+            lead_text = "同期相关性最强"
+        
+        st.info(f"**发现**: {lead_text}（相关系数: {best_row['pearson_corr']:.4f}）")
+    
+    st.divider()
+    
+    # ========== 4. 滚动相关分析 ==========
+    st.subheader("4. 滚动相关分析（90天窗口）")
+    st.caption("观察相关性随时间的变化，揭示不同市场周期下关系的差异")
+    
+    rolling_df = results["rolling_correlation"]
+    if not rolling_df.empty:
+        rolling_df["date_dt"] = pd.to_datetime(rolling_df["date"])
+        
+        fig4 = go.Figure()
+        fig4.add_trace(go.Scatter(
+            x=rolling_df["date_dt"],
+            y=rolling_df["rolling_corr"],
+            mode="lines",
+            fill="tozeroy",
+            line=dict(color="#8b5cf6"),
+        ))
+        fig4.add_hline(y=0, line_dash="dash", line_color="gray")
+        fig4.update_layout(
+            xaxis_title="",
+            yaxis_title="90天滚动相关系数",
+            height=400,
+        )
+        st.plotly_chart(fig4, use_container_width=True)
+        
+        # 统计正负相关的时期
+        pos_pct = (rolling_df["rolling_corr"] > 0).mean() * 100
+        neg_pct = (rolling_df["rolling_corr"] < 0).mean() * 100
+        st.info(f"**统计**: 正相关时期占比 {pos_pct:.1f}%，负相关时期占比 {neg_pct:.1f}%")
+    
+    st.divider()
+    
+    # ========== 5. 格兰杰因果检验 ==========
+    st.subheader("5. 格兰杰因果检验")
+    st.caption("检验时间序列之间的预测因果关系（非真正因果关系，仅表示预测能力）")
+    
+    granger = results.get("granger_causality")
+    if granger:
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.markdown("##### USDC溢价 → BTC价格")
+            sig = granger.usdc_causes_btc_pvalue < 0.05
+            st.metric("F统计量", f"{granger.usdc_causes_btc_fstat:.2f}")
+            st.metric("p-value", f"{granger.usdc_causes_btc_pvalue:.4f}")
+            if sig:
+                st.success("✅ USDC溢价对BTC价格有显著预测作用")
+            else:
+                st.warning("❌ 无显著预测作用")
+        
+        with col2:
+            st.markdown("##### BTC价格 → USDC溢价")
+            sig = granger.btc_causes_usdc_pvalue < 0.05
+            st.metric("F统计量", f"{granger.btc_causes_usdc_fstat:.2f}")
+            st.metric("p-value", f"{granger.btc_causes_usdc_pvalue:.4f}")
+            if sig:
+                st.success("✅ BTC价格对USDC溢价有显著预测作用")
+            else:
+                st.warning("❌ 无显著预测作用")
+        
+        st.info(f"**结论**: {granger.interpretation()}")
+    else:
+        st.warning("格兰杰因果检验需要statsmodels库，或数据量不足")
+    
+    st.divider()
+    
+    # ========== 6. 分区间分析 ==========
+    st.subheader("6. 分区间分析")
+    st.caption("在不同BTC价格水平下的相关性可能不同")
+    
+    regime_df = results.get("regime_analysis")
+    if regime_df is not None and not regime_df.empty:
+        fig5 = go.Figure()
+        colors = ["#ef4444", "#f97316", "#22c55e", "#3b82f6"]
+        fig5.add_trace(go.Bar(
+            x=regime_df["btc_quartile"].astype(str),
+            y=regime_df["pearson_corr"],
+            marker_color=colors[:len(regime_df)],
+            text=[f"n={n}" for n in regime_df["n_samples"]],
+            textposition="outside",
+        ))
+        fig5.update_layout(
+            xaxis_title="BTC价格区间（四分位）",
+            yaxis_title="皮尔逊相关系数",
+            height=400,
+        )
+        st.plotly_chart(fig5, use_container_width=True)
+        
+        st.dataframe(
+            regime_df.style.format({
+                "pearson_corr": "{:.4f}",
+                "pearson_pvalue": "{:.4e}",
+            }),
+            use_container_width=True,
+            hide_index=True,
+        )
+    
+    st.divider()
+    
+    # ========== 7. 回归分析 ==========
+    st.subheader("7. 线性回归分析")
+    
+    reg = results["regression"]
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        st.metric("截距 (Intercept)", f"${reg.intercept:,.2f}")
+    with col2:
+        st.metric("斜率 (Slope)", f"${reg.slope:,.2f}/1%溢价")
+    with col3:
+        st.metric("R² (决定系数)", f"{reg.r_squared:.4f}")
+    
+    st.info(f"**解释**: {reg.interpretation()}")
+    
+    st.divider()
+    
+    # ========== 8. 总结报告 ==========
+    st.subheader("8. 分析总结")
+    
+    summary = generate_summary_report(results)
+    st.code(summary, language=None)
+    
+    # 关键发现
+    st.markdown("### 关键发现")
+    
+    findings = []
+    
+    # 基于相关性的发现
+    if abs(corr.pearson_corr) > 0.3 and corr.is_significant():
+        direction = "负相关" if corr.pearson_corr < 0 else "正相关"
+        findings.append(f"📊 USDC溢价与BTC价格存在**显著{direction}**（r={corr.pearson_corr:.3f}）")
+        if corr.pearson_corr < 0:
+            findings.append("   → 这意味着当市场恐慌（BTC下跌）时，USDC溢价倾向于上升（投资者寻求稳定币避险）")
+    else:
+        findings.append("📊 USDC溢价与BTC价格之间**没有发现显著的线性关系**")
+    
+    # 基于滞后分析的发现
+    if not lag_df.empty:
+        best_idx = lag_df["pearson_corr"].abs().idxmax()
+        best_lag = lag_df.loc[best_idx, "lag"]
+        if abs(best_lag) > 3:
+            if best_lag > 0:
+                findings.append(f"⏱️ USDC溢价变化**领先**BTC价格变化约{int(best_lag)}天")
+            else:
+                findings.append(f"⏱️ BTC价格变化**领先**USDC溢价变化约{abs(int(best_lag))}天")
+    
+    # 基于格兰杰因果的发现
+    if granger:
+        if granger.usdc_causes_btc_pvalue < 0.05:
+            findings.append("🔮 USDC溢价对BTC价格具有**预测能力**（格兰杰因果显著）")
+        if granger.btc_causes_usdc_pvalue < 0.05:
+            findings.append("🔮 BTC价格对USDC溢价具有**预测能力**（格兰杰因果显著）")
+    
+    # 滚动相关发现
+    if not rolling_df.empty:
+        pos_pct = (rolling_df["rolling_corr"] > 0).mean() * 100
+        if pos_pct > 70:
+            findings.append("📈 在分析期间，两者**大部分时间呈正相关**")
+        elif pos_pct < 30:
+            findings.append("📉 在分析期间，两者**大部分时间呈负相关**")
+        else:
+            findings.append("🔄 关系**随时间变化较大**，可能受市场周期影响")
+    
+    for finding in findings:
+        st.markdown(finding)
+    
+    st.divider()
+    
+    # 原始数据预览
+    with st.expander("查看原始合并数据"):
+        st.dataframe(merged[["date", "usdc_premium", "btc_price"]], use_container_width=True)
+
+
 # --- Page switch (sidebar) ---
 with st.sidebar:
-    page = st.radio("切换", ["数据看板", "聪明钱地址"], index=0)
+    page = st.radio("切换", ["数据看板", "USDC vs BTC分析", "聪明钱地址"], index=0)
 
 if page == "数据看板":
     render_dashboard()
+elif page == "USDC vs BTC分析":
+    render_usdc_btc_analysis()
 else:
     render_smart_money()
